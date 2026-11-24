@@ -45,6 +45,34 @@ public class PredictionController : ControllerBase
         return Ok(ApiResponse<PredictionResponse>.Ok(result));
     }
 
+    [HttpGet("{id:guid}/weekly-reference")]
+    public async Task<IActionResult> GetWeeklyReference(Guid id, CancellationToken ct)
+    {
+        var userId = User.GetUserId();
+        var execution = await _db.PredictionExecutions.AsNoTracking()
+            .Where(row => row.Id == id && row.ExecutedBy == userId)
+            .Select(row => new { row.DatasetId }).SingleOrDefaultAsync(ct);
+        if (execution is null) return NotFound();
+
+        var start = await _db.ForecastResults.AsNoTracking()
+            .Where(row => row.PredictionExecutionId == id)
+            .MinAsync(row => (DateTime?)row.ForecastDate, ct);
+        if (start is null) return NotFound();
+
+        var end = start.Value.Date;
+        var first = end.AddDays(-7);
+        var history = _db.HistoricalDailyPoints.AsNoTracking()
+            .Where(row => row.DatasetId == execution.DatasetId && row.Date < end);
+        if (!await history.AnyAsync(row => row.Date <= first, ct))
+            return Ok(new { available = false, products = Array.Empty<object>() });
+
+        var products = await history.Where(row => row.Date >= first)
+            .GroupBy(row => row.ProductName)
+            .Select(group => new { product = group.Key, quantity = group.Sum(row => row.Quantity) })
+            .ToListAsync(ct);
+        return Ok(new { available = true, products });
+    }
+
     [HttpGet("history")]
     public async Task<ActionResult<ApiResponse<IReadOnlyList<PredictionSummaryResponse>>>> GetHistory(CancellationToken ct)
     {
