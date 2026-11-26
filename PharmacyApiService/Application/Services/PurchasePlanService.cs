@@ -167,7 +167,7 @@ public class PurchasePlanService : IPurchasePlanService
 
         var (actualSales, actualPrices, firstSale, lastSale) = ParseEvaluationFile(
             actualSalesFile, productCol, quantityCol, priceCol, salesDateColumn, (period.Start.Date, period.End.Date));
-        if (actualSales.Count == 0)
+        if (actualSales.Count == 0 && !firstSale.HasValue)
             throw new ValidationException("salesDateColumn", "El archivo no contiene ventas dentro del período del plan.");
         if (!confirmOutsidePeriod && (firstSale < period.Start.Date || lastSale > period.End.Date))
             throw new ValidationException("salesOutsideForecastPeriod",
@@ -220,19 +220,6 @@ public class PurchasePlanService : IPurchasePlanService
         var normalizedPharmacy = pharmacyPlan.GroupBy(kv => NormName(kv.Key))
             .ToDictionary(g => g.Key, g => g.Sum(kv => kv.Value));
         var planKeys = plan.Items.Select(i => NormName(i.ProductName)).ToHashSet();
-        var missingSales = plan.Items.Where(i => !normalizedSales.ContainsKey(NormName(i.ProductName)))
-            .Select(i => i.ProductName).ToList();
-        var extraSales = actualSales.Keys.Where(name => !planKeys.Contains(NormName(name))).ToList();
-        if (missingSales.Count > 0 || extraSales.Count > 0)
-            throw new ValidationException(new Dictionary<string, string[]>
-            {
-                ["products"] = [$"Productos sin correspondencia. Sin ventas informadas: {string.Join(", ", missingSales)}. " +
-                    $"Sin producto en el plan: {string.Join(", ", extraSales)}. Informa cero explícitamente cuando no hubo ventas."],
-                ["missingSalesProducts"] = missingSales.ToArray(),
-                ["unmatchedSalesProducts"] = extraSales.ToArray(),
-                ["matchedProducts"] = plan.Items.Where(i => normalizedSales.ContainsKey(NormName(i.ProductName)))
-                    .Select(i => i.ProductName).ToArray()
-            });
         if (hasPharmacyPlan && planKeys.Any(key => !normalizedPharmacy.ContainsKey(key)))
             throw new ValidationException("pharmacyPlan", "El plan de la farmacia debe informar cantidades para todos los productos evaluados, incluyendo ceros.");
         var historicalStarts = await _db.HistoricalDailyPoints
@@ -245,13 +232,13 @@ public class PurchasePlanService : IPurchasePlanService
             .ToDictionary(group => group.Key, group => group.Min(row => row.FirstDate),
                 StringComparer.OrdinalIgnoreCase);
 
-        // Only evaluate products that appear in the actual-sales CSV.
+        // Evaluate every product in the purchase plan. Products absent from the
+        // actual-sales file represent zero sales for the evaluation period.
         var items = plan.Items
-            .Where(i => normalizedSales.ContainsKey(NormName(i.ProductName)))
             .Select(i =>
             {
                 var key        = NormName(i.ProductName);
-                var actualSold = normalizedSales[key];
+                var actualSold = normalizedSales.GetValueOrDefault(key, 0d);
                 if (!firstDateByProduct.TryGetValue(key, out var firstHistoricalDate)
                     || (period.Start.Date - firstHistoricalDate.Date).TotalDays < PlanEvaluationResponse.MinimumHistoryDays)
                 {
@@ -476,6 +463,10 @@ public class PurchasePlanService : IPurchasePlanService
         while (reader.Read())
         {
             if (Enumerable.Range(0, reader.FieldCount).All(i => string.IsNullOrWhiteSpace(reader.GetValue(i)?.ToString()))) continue;
+            var product = reader.GetValue(productIndex)?.ToString()?.Trim();
+            // Ignore residual spreadsheet rows without a product, just like fully empty rows.
+            // They must not affect the evaluation period or produce a false validation error.
+            if (string.IsNullOrWhiteSpace(product)) continue;
             if (dateIndex >= 0)
             {
                 var rawDate = reader.GetValue(dateIndex);
@@ -488,8 +479,6 @@ public class PurchasePlanService : IPurchasePlanService
                 if (!lastSale.HasValue || date.Date > lastSale.Value) lastSale = date.Date;
                 if (period is { } range && (date.Date < range.Start || date.Date > range.End)) continue;
             }
-            var product = reader.GetValue(productIndex)?.ToString()?.Trim();
-            if (string.IsNullOrWhiteSpace(product)) throw new ValidationException("file", "Hay filas sin nombre de producto.");
             primary[product] = primary.GetValueOrDefault(product) + Number(quantityIndex);
             if (priceIndex >= 0) secondary[product] = Number(priceIndex);
         }
